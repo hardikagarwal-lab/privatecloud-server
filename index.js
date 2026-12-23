@@ -47,7 +47,11 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
 const NTFY_PUSH_URL = (process.env.NTFY_PUSH_URL || "").trim();
 
-function forwardToNtfyApp(packet) {
+// Sequential FIFO queue for ntfy.sh so rapid 2-3 message bursts never collide or drop
+const ntfyQueue = [];
+let ntfyDraining = false;
+
+function enqueueNtfyPush(packet) {
   if (!NTFY_PUSH_URL) return;
   if (packet.topic !== "hardik_invite_992" && packet.topic !== "hardik_sync_992") return;
   const msg = String(packet.message || "");
@@ -63,17 +67,65 @@ function forwardToNtfyApp(packet) {
   }
   if (!body) return;
 
-  fetch(NTFY_PUSH_URL, {
-    method: "POST",
-    headers: {
-      "Title": packet.topic === "hardik_sync_992" ? "PrivateCloud Alert" : "PrivateCloud",
-      "Priority": packet.topic === "hardik_sync_992" ? "3" : "4"
-    },
-    body: body.slice(0, 500)
-  }).catch(() => {});
+  ntfyQueue.push({
+    title: packet.topic === "hardik_sync_992" ? "PrivateCloud Alert" : "PrivateCloud",
+    priority: packet.topic === "hardik_sync_992" ? "3" : "4",
+    body: body.slice(0, 500),
+    attempts: 0
+  });
+  drainNtfyQueue();
 }
 
-// Single-request ceiling: 95 MiB on PC (accepts 90 MiB chunks safely under Cloudflare 100 MB cap), 50 MiB on Render
+async function drainNtfyQueue() {
+  if (ntfyDraining) return;
+  ntfyDraining = true;
+  try {
+    while (ntfyQueue.length > 0) {
+      const item = ntfyQueue[0];
+      let delivered = false;
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 6000);
+      try {
+        const r = await fetch(NTFY_PUSH_URL, {
+          method: "POST",
+          headers: {
+            "Title": item.title,
+            "Priority": item.priority
+          },
+          body: item.body,
+          signal: ctrl.signal
+        });
+        if (r.ok) {
+          delivered = true;
+        } else {
+          console.warn(`NTFY_HTTP_${r.status} (attempt ${item.attempts + 1})`);
+        }
+      } catch (err) {
+        console.warn(`NTFY_ERR (attempt ${item.attempts + 1}):`, err.message || err);
+      } finally {
+        clearTimeout(tid);
+      }
+
+      if (delivered) {
+        ntfyQueue.shift();
+        if (ntfyQueue.length > 0) {
+          await new Promise(r => setTimeout(r, 350));
+        }
+      } else {
+        item.attempts++;
+        if (item.attempts >= 4) {
+          console.error("NTFY_DROPPED after 4 attempts:", item.body.slice(0, 60));
+          ntfyQueue.shift();
+        } else {
+          await new Promise(r => setTimeout(r, item.attempts * 1200));
+        }
+      }
+    }
+  } finally {
+    ntfyDraining = false;
+  }
+}
+
 const MAX_UPLOAD_BYTES = (IS_PC ? 95 : 50) * 1024 * 1024;
 const MAX_CHUNKED_TOTAL_BYTES = (IS_PC ? 2048 : 50) * 1024 * 1024;
 const RETENTION_SEC = 7 * 24 * 60 * 60;
@@ -139,13 +191,59 @@ app.use(cors({
 
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: 420,
+  limit: 600,
   standardHeaders: "draft-8",
   legacyHeaders: false,
   message: { error: "Too many requests. Please try again shortly." }
 });
 
 const clients = new Set();
+
+// Fast in-memory caches so sending, SSE, polling, and file serving never wait on Supabase round-trips
+const recentPackets = [];
+const recentIdemMap = new Map();
+const recentFileMetaMap = new Map();
+
+function rememberFileMeta(filename, att) {
+  if (!filename || !att) return;
+  recentFileMetaMap.set(filename, att);
+  if (recentFileMetaMap.size > 1000) {
+    const firstKey = recentFileMetaMap.keys().next().value;
+    recentFileMetaMap.delete(firstKey);
+  }
+}
+
+function recordRecentPacket(packet, idempotencyKey) {
+  recentPackets.push(packet);
+  if (recentPackets.length > 500) recentPackets.shift();
+  if (idempotencyKey) {
+    recentIdemMap.set(idempotencyKey, packet);
+    if (recentIdemMap.size > 1000) {
+      const firstKey = recentIdemMap.keys().next().value;
+      recentIdemMap.delete(firstKey);
+    }
+  }
+  if (packet.attachment && packet.attachment.url && packet.attachment.url.startsWith("/file/")) {
+    rememberFileMeta(packet.attachment.url.slice(6), packet.attachment);
+  }
+}
+
+async function persistMessageToSupabase(record) {
+  const delays = [1500, 4000, 8000];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const { error } = await supabase.from("messages").insert(record);
+      if (!error || error.code === "23505") return;
+      throw error;
+    } catch (err) {
+      if (attempt === delays.length) {
+        console.error("DB_PERSIST_FAILED:", err.message || err);
+        return;
+      }
+      await new Promise(r => setTimeout(r, delays[attempt]));
+    }
+  }
+}
 
 function rowToPacket(row) {
   let attachment = null;
@@ -273,6 +371,7 @@ app.get("/health", async (req, res) => {
       db: "ok",
       media: IS_PC ? "local_disk_D" : "render_local_disk",
       supabaseStorage: "disabled",
+      fastPush: true,
       retention: "7 days",
       chunkSizeMB: 90,
       maxUploadMB: Math.round(MAX_CHUNKED_TOTAL_BYTES / (1024 * 1024))
@@ -329,7 +428,6 @@ app.post("/internal/register-primary", express.json({ limit: "2kb" }), async (re
 
 app.use(apiLimiter);
 
-// Serve media directly from local disk (zero Supabase Storage)
 app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   try {
     const filename = req.params.filename;
@@ -337,20 +435,26 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
       return res.status(400).send("Invalid filename");
     }
 
-    const { data: record, error: dbErr } = await supabase
-      .from("messages")
-      .select("attachment")
-      .eq("attachment->>url", "/file/" + filename)
-      .limit(1)
-      .maybeSingle();
+    let att = recentFileMetaMap.get(filename) || null;
+    if (!att) {
+      const { data: record, error: dbErr } = await supabase
+        .from("messages")
+        .select("attachment")
+        .eq("attachment->>url", "/file/" + filename)
+        .limit(1)
+        .maybeSingle();
 
-    if (dbErr || !record || !record.attachment) {
-      return res.status(404).send("File not found or expired");
+      if (!dbErr && record && record.attachment) {
+        att = typeof record.attachment === "string"
+          ? JSON.parse(record.attachment)
+          : record.attachment;
+        rememberFileMeta(filename, att);
+      }
     }
 
-    const att = typeof record.attachment === "string"
-      ? JSON.parse(record.attachment)
-      : record.attachment;
+    if (!att) {
+      return res.status(404).send("File not found or expired");
+    }
 
     const contentType = att.type || "application/octet-stream";
     const safeName = String(att.name || filename).replace(/[^\w.\- ()]/g, "_");
@@ -404,7 +508,6 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   }
 });
 
-// Live SSE push stream (authenticated via 10-minute signed ticket)
 app.get("/:topics/sse", (req, res) => {
   const topics = req.params.topics.split(",");
   if (!areValidTopics(topics)) {
@@ -473,7 +576,6 @@ app.use((err, req, res, next) => {
   return next(err);
 });
 
-// Receive one chunk (up to 90 MiB on PC) and write asynchronously to D:\PrivateCloud\media
 app.post("/upload/chunk", async (req, res) => {
   try {
     if (!IS_PC) {
@@ -509,7 +611,6 @@ app.post("/upload/chunk", async (req, res) => {
   }
 });
 
-// Assemble all chunks into final media file on D: drive & broadcast message
 app.post("/upload/complete", async (req, res) => {
   try {
     if (!IS_PC) {
@@ -519,13 +620,8 @@ app.post("/upload/complete", async (req, res) => {
     const rawIdem = String(req.get("x-idempotency-key") || "").trim();
     const idempotencyKey = /^[A-Za-z0-9._:-]{8,128}$/.test(rawIdem) ? rawIdem : null;
 
-    if (idempotencyKey) {
-      const { data: existing } = await supabase
-        .from("messages")
-        .select("id, time, topic, message, attachment")
-        .eq("idempotency_key", idempotencyKey)
-        .maybeSingle();
-      if (existing) return res.json(rowToPacket(existing));
+    if (idempotencyKey && recentIdemMap.has(idempotencyKey)) {
+      return res.json(recentIdemMap.get(idempotencyKey));
     }
 
     let payload = {};
@@ -583,36 +679,20 @@ app.post("/upload/complete", async (req, res) => {
       storage: "pc"
     };
 
-    const { data: inserted, error: insErr } = await supabase
-      .from("messages")
-      .insert({
-        id,
-        idempotency_key: idempotencyKey,
-        topic,
-        message: "",
-        time,
-        attachment
-      })
-      .select("id, time, topic, message, attachment")
-      .single();
+    const packet = { id, time, event: "message", topic, message: "", attachment };
+    recordRecentPacket(packet, idempotencyKey);
 
-    if (insErr) {
-      fs.promises.unlink(finalPath).catch(() => {});
-      if (insErr.code === "23505" && idempotencyKey) {
-        const { data: existing } = await supabase
-          .from("messages")
-          .select("id, time, topic, message, attachment")
-          .eq("idempotency_key", idempotencyKey)
-          .maybeSingle();
-        if (existing) return res.json(rowToPacket(existing));
-      }
-      throw insErr;
-    }
-
-    const packet = rowToPacket(inserted);
     res.json(packet);
     broadcast(packet);
-    forwardToNtfyApp(packet);
+    enqueueNtfyPush(packet);
+    persistMessageToSupabase({
+      id,
+      idempotency_key: idempotencyKey,
+      topic,
+      message: "",
+      time,
+      attachment
+    });
   } catch (error) {
     console.error("Chunk complete error:", error.message || error);
     res.status(500).json({ error: "Unable to finalize chunked upload" });
@@ -630,7 +710,6 @@ app.post("/:topic", async (req, res) => {
     const time = Math.floor(Date.now() / 1000);
     const id = crypto.randomUUID();
 
-    // Fast-path ephemeral control packets (typing, FX, live drawing, games) — skip DB for instant delivery
     if (String(req.get("cache") || "").toLowerCase() === "no" && !req.query.filename) {
       const packet = { id, time, event: "message", topic, message: body.toString("utf8") };
       res.json(packet);
@@ -641,21 +720,12 @@ app.post("/:topic", async (req, res) => {
     const rawIdem = String(req.get("x-idempotency-key") || "").trim();
     const idempotencyKey = /^[A-Za-z0-9._:-]{8,128}$/.test(rawIdem) ? rawIdem : null;
 
-    if (idempotencyKey) {
-      const { data: existing } = await supabase
-        .from("messages")
-        .select("id, time, topic, message, attachment")
-        .eq("idempotency_key", idempotencyKey)
-        .maybeSingle();
-
-      if (existing) {
-        return res.json(rowToPacket(existing));
-      }
+    if (idempotencyKey && recentIdemMap.has(idempotencyKey)) {
+      return res.json(recentIdemMap.get(idempotencyKey));
     }
 
     let message = "";
     let attachment = null;
-    let storedName = null;
 
     if (req.query.filename && body.length > 0) {
       const originalName = path.basename(String(req.query.filename))
@@ -667,7 +737,7 @@ app.post("/:topic", async (req, res) => {
         .replace(/[^a-z0-9.]/g, "")
         .slice(0, 12);
 
-      storedName = crypto.randomUUID() + extension;
+      const storedName = crypto.randomUUID() + extension;
       const contentType = req.get("content-type") || "application/octet-stream";
 
       await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
@@ -683,38 +753,29 @@ app.post("/:topic", async (req, res) => {
       message = body.toString("utf8");
     }
 
-    const { data: inserted, error: insErr } = await supabase
-      .from("messages")
-      .insert({
-        id,
-        idempotency_key: idempotencyKey,
-        topic,
-        message,
-        time,
-        attachment
-      })
-      .select("id, time, topic, message, attachment")
-      .single();
+    const packet = {
+      id,
+      time,
+      event: "message",
+      topic,
+      message,
+      ...(attachment ? { attachment } : {})
+    };
 
-    if (insErr) {
-      if (storedName) {
-        fs.promises.unlink(path.join(MEDIA_DIR, storedName)).catch(() => {});
-      }
-      if (insErr.code === "23505" && idempotencyKey) {
-        const { data: existing } = await supabase
-          .from("messages")
-          .select("id, time, topic, message, attachment")
-          .eq("idempotency_key", idempotencyKey)
-          .maybeSingle();
-        if (existing) return res.json(rowToPacket(existing));
-      }
-      throw insErr;
-    }
+    recordRecentPacket(packet, idempotencyKey);
 
-    const packet = rowToPacket(inserted);
+    // Respond, push over SSE, and trigger ntfy IMMEDIATELY — persist to Supabase asynchronously
     res.json(packet);
     broadcast(packet);
-    forwardToNtfyApp(packet);
+    enqueueNtfyPush(packet);
+    persistMessageToSupabase({
+      id,
+      idempotency_key: idempotencyKey,
+      topic,
+      message,
+      time,
+      attachment
+    });
   } catch (error) {
     console.error("Message upload error:", error.message || error);
     res.status(500).json({ error: "Unable to save message" });
@@ -741,17 +802,35 @@ app.get("/:topics/json", async (req, res) => {
       sinceTime = Math.floor(Date.now() / 1000) - 1800;
     }
 
-    const { data: rows, error } = await supabase
-      .from("messages")
-      .select("id, time, topic, message, attachment")
-      .in("topic", topics)
-      .gte("time", sinceTime)
-      .order("seq", { ascending: true })
-      .limit(2000);
+    let rows = [];
+    try {
+      const { data, error } = await supabase
+        .from("messages")
+        .select("id, time, topic, message, attachment")
+        .in("topic", topics)
+        .gte("time", sinceTime)
+        .order("seq", { ascending: true })
+        .limit(2000);
+      if (!error && data) rows = data;
+    } catch (dbErr) {
+      console.error("History DB read warning:", dbErr.message || dbErr);
+    }
 
-    if (error) throw error;
+    const seen = new Set();
+    const output = [];
+    for (const row of rows) {
+      const pkt = rowToPacket(row);
+      seen.add(pkt.id);
+      output.push(pkt);
+    }
+    for (const pkt of recentPackets) {
+      if (seen.has(pkt.id)) continue;
+      if (!topics.includes(pkt.topic)) continue;
+      if ((pkt.time || 0) < sinceTime) continue;
+      seen.add(pkt.id);
+      output.push(pkt);
+    }
 
-    const output = (rows || []).map(rowToPacket);
     res.type("text/plain").send(output.map(item => JSON.stringify(item)).join("\n"));
   } catch (error) {
     console.error("History error:", error.message || error);
@@ -846,6 +925,6 @@ app.listen(PORT, HOST, () => {
   console.log("--------------------------------");
   console.log(`PrivateCloud backend running (${SERVER_ROLE})`);
   console.log(`http://${HOST}:${PORT}`);
-  console.log(`Media storage: ${MEDIA_DIR} (Supabase Storage disabled, 90 MB chunks)`);
+  console.log(`FastPush + ntfy Queue enabled | Media: ${MEDIA_DIR}`);
   console.log("--------------------------------");
 });
