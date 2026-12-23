@@ -42,7 +42,6 @@ const IS_PC = SERVER_ROLE === "pc";
 const BACKUP_SERVER_URL = (process.env.BACKUP_SERVER_URL || "https://privatecloud-server.onrender.com").replace(/\/+$/, "");
 const ROOT = path.join(__dirname, "..");
 
-// PC stores media on D:\PrivateCloud\media; Render stores media on its own local disk (no Supabase Storage)
 const MEDIA_DIR = IS_PC ? path.join(ROOT, "media") : path.join(__dirname, "media");
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 
@@ -74,10 +73,13 @@ function forwardToNtfyApp(packet) {
   }).catch(() => {});
 }
 
-// 95 MB max on PC (Cloudflare Tunnel limit), 50 MB max on Render Free (512 MB RAM safety)
+// Single-request ceiling: 95 MiB on PC (accepts 90 MiB chunks safely under Cloudflare 100 MB cap), 50 MiB on Render
 const MAX_UPLOAD_BYTES = (IS_PC ? 95 : 50) * 1024 * 1024;
+const MAX_CHUNKED_TOTAL_BYTES = (IS_PC ? 2048 : 50) * 1024 * 1024;
 const RETENTION_SEC = 7 * 24 * 60 * 60;
+const CHUNK_STALE_MS = 6 * 60 * 60 * 1000;
 const RENDER_DISK_CAP_BYTES = 400 * 1024 * 1024;
+const SSE_TICKET_MS = 10 * 60 * 1000;
 
 const ALLOWED_TOPICS = new Set([
   "hardik_invite_992",
@@ -92,6 +94,27 @@ function isValidTopic(topic) {
 
 function areValidTopics(topics) {
   return topics.length > 0 && topics.every(isValidTopic);
+}
+
+function createSseTicket() {
+  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + SSE_TICKET_MS })).toString("base64url");
+  const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + payload).digest("base64url");
+  return { ticket: payload + "." + sig, expiresIn: SSE_TICKET_MS };
+}
+
+function verifySseTicket(ticket) {
+  try {
+    if (typeof ticket !== "string") return false;
+    const parts = ticket.split(".");
+    if (parts.length !== 2) return false;
+    const expected = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + parts[0]).digest();
+    const actual = Buffer.from(parts[1], "base64url");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
+    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    return Number.isFinite(payload.exp) && payload.exp > Date.now();
+  } catch (_) {
+    return false;
+  }
 }
 
 const supabase = createClient(
@@ -116,34 +139,11 @@ app.use(cors({
 
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: 360,
+  limit: 420,
   standardHeaders: "draft-8",
   legacyHeaders: false,
   message: { error: "Too many requests. Please try again shortly." }
 });
-
-const SSE_TICKET_MS = 10 * 60 * 1000;
-
-function createSseTicket() {
-  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + SSE_TICKET_MS })).toString("base64url");
-  const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + payload).digest("base64url");
-  return { ticket: payload + "." + sig, expiresIn: SSE_TICKET_MS };
-}
-
-function verifySseTicket(ticket) {
-  try {
-    if (typeof ticket !== "string") return false;
-    const parts = ticket.split(".");
-    if (parts.length !== 2) return false;
-    const expected = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + parts[0]).digest();
-    const actual = Buffer.from(parts[1], "base64url");
-    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
-    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
-    return Number.isFinite(payload.exp) && payload.exp > Date.now();
-  } catch (_) {
-    return false;
-  }
-}
 
 const clients = new Set();
 
@@ -215,6 +215,34 @@ function streamLocalFile(req, res, localPath, contentType, disp) {
   return stream.pipe(res);
 }
 
+async function assembleChunks(uploadId, totalChunks, finalPath) {
+  const out = fs.createWriteStream(finalPath);
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      const partPath = path.join(MEDIA_DIR, `.chunk_${uploadId}_${i}`);
+      await new Promise((resolve, reject) => {
+        const inp = fs.createReadStream(partPath);
+        inp.on("error", reject);
+        out.once("error", reject);
+        inp.on("end", resolve);
+        inp.pipe(out, { end: false });
+      });
+    }
+    await new Promise((resolve, reject) => {
+      out.once("error", reject);
+      out.end(resolve);
+    });
+  } catch (err) {
+    try { out.destroy(); } catch (_) {}
+    try { await fs.promises.unlink(finalPath); } catch (_) {}
+    throw err;
+  }
+
+  for (let i = 0; i < totalChunks; i++) {
+    fs.promises.unlink(path.join(MEDIA_DIR, `.chunk_${uploadId}_${i}`)).catch(() => {});
+  }
+}
+
 app.get("/", (req, res) => {
   const f = path.join(ROOT, "frontend.html");
   if (fs.existsSync(f)) return res.sendFile(f);
@@ -246,7 +274,8 @@ app.get("/health", async (req, res) => {
       media: IS_PC ? "local_disk_D" : "render_local_disk",
       supabaseStorage: "disabled",
       retention: "7 days",
-      maxUploadMB: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))
+      chunkSizeMB: 90,
+      maxUploadMB: Math.round(MAX_CHUNKED_TOTAL_BYTES / (1024 * 1024))
     });
   } catch (err) {
     return res.status(503).json({
@@ -300,7 +329,7 @@ app.post("/internal/register-primary", express.json({ limit: "2kb" }), async (re
 
 app.use(apiLimiter);
 
-// Serve media directly from this server's local disk (zero Supabase Storage)
+// Serve media directly from local disk (zero Supabase Storage)
 app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   try {
     const filename = req.params.filename;
@@ -327,13 +356,11 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
     const safeName = String(att.name || filename).replace(/[^\w.\- ()]/g, "_");
     const disp = req.query.dl === "1" ? `attachment; filename="${safeName}"` : "inline";
 
-    // 1. Serve from local disk (D:\PrivateCloud\media on PC, local media/ folder on Render)
     const localPath = path.join(MEDIA_DIR, filename);
     if (fs.existsSync(localPath)) {
       return streamLocalFile(req, res, localPath, contentType, disp);
     }
 
-    // 2. If PC is online and the file was uploaded while on Render, fetch once from Render
     if (IS_PC && att.storage === "render" && BACKUP_SERVER_URL) {
       const { ticket } = createFileTicket(filename);
       const fwdHeaders = {};
@@ -440,10 +467,156 @@ app.use(express.raw({
 app.use((err, req, res, next) => {
   if (err && err.type === "entity.too.large") {
     return res.status(413).json({
-      error: `File exceeds maximum upload limit (${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB)`
+      error: `Single request exceeds limit (${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB)`
     });
   }
   return next(err);
+});
+
+// Receive one chunk (up to 90 MiB on PC) and write asynchronously to D:\PrivateCloud\media
+app.post("/upload/chunk", async (req, res) => {
+  try {
+    if (!IS_PC) {
+      return res.status(413).json({ error: "Chunked uploads over 50 MB are only supported on PC" });
+    }
+    const uploadId = String(req.query.uploadId || "").trim();
+    const chunkIndex = parseInt(String(req.query.chunkIndex || ""), 10);
+    const totalChunks = parseInt(String(req.query.totalChunks || ""), 10);
+
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(uploadId)) {
+      return res.status(400).json({ error: "Invalid uploadId" });
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 30) {
+      return res.status(400).json({ error: "Invalid totalChunks" });
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ error: "Invalid chunkIndex" });
+    }
+
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!body.length) {
+      return res.status(400).json({ error: "Empty chunk" });
+    }
+
+    await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
+    const partPath = path.join(MEDIA_DIR, `.chunk_${uploadId}_${chunkIndex}`);
+    await fs.promises.writeFile(partPath, body);
+
+    return res.json({ ok: true, uploadId, chunkIndex, size: body.length });
+  } catch (err) {
+    console.error("Chunk upload error:", err.message || err);
+    return res.status(500).json({ error: "Unable to save chunk" });
+  }
+});
+
+// Assemble all chunks into final media file on D: drive & broadcast message
+app.post("/upload/complete", async (req, res) => {
+  try {
+    if (!IS_PC) {
+      return res.status(413).json({ error: "Chunked uploads over 50 MB are only supported on PC" });
+    }
+
+    const rawIdem = String(req.get("x-idempotency-key") || "").trim();
+    const idempotencyKey = /^[A-Za-z0-9._:-]{8,128}$/.test(rawIdem) ? rawIdem : null;
+
+    if (idempotencyKey) {
+      const { data: existing } = await supabase
+        .from("messages")
+        .select("id, time, topic, message, attachment")
+        .eq("idempotency_key", idempotencyKey)
+        .maybeSingle();
+      if (existing) return res.json(rowToPacket(existing));
+    }
+
+    let payload = {};
+    try {
+      payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "{}");
+    } catch (_) {
+      return res.status(400).json({ error: "Invalid JSON payload" });
+    }
+
+    const topic = String(payload.topic || "");
+    const uploadId = String(payload.uploadId || "").trim();
+    const totalChunks = parseInt(String(payload.totalChunks || ""), 10);
+
+    if (!isValidTopic(topic)) return res.status(400).json({ error: "Invalid topic" });
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(uploadId)) return res.status(400).json({ error: "Invalid uploadId" });
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 30) {
+      return res.status(400).json({ error: "Invalid totalChunks" });
+    }
+
+    let totalBytes = 0;
+    for (let i = 0; i < totalChunks; i++) {
+      const partPath = path.join(MEDIA_DIR, `.chunk_${uploadId}_${i}`);
+      try {
+        const st = await fs.promises.stat(partPath);
+        totalBytes += st.size;
+      } catch (_) {
+        return res.status(400).json({ error: `Missing chunk ${i}` });
+      }
+    }
+
+    if (totalBytes <= 0 || totalBytes > MAX_CHUNKED_TOTAL_BYTES) {
+      return res.status(413).json({ error: `Total file exceeds ${Math.round(MAX_CHUNKED_TOTAL_BYTES / (1024 * 1024))} MB limit` });
+    }
+
+    const originalName = path.basename(String(payload.filename || "video.mp4"))
+      .replace(/[^\w.\- ()]/g, "_")
+      .slice(0, 120);
+    const extension = path.extname(originalName)
+      .toLowerCase()
+      .replace(/[^a-z0-9.]/g, "")
+      .slice(0, 12);
+
+    const storedName = crypto.randomUUID() + extension;
+    const finalPath = path.join(MEDIA_DIR, storedName);
+    const contentType = String(payload.contentType || "application/octet-stream").slice(0, 120);
+
+    await assembleChunks(uploadId, totalChunks, finalPath);
+
+    const time = Math.floor(Date.now() / 1000);
+    const id = crypto.randomUUID();
+    const attachment = {
+      name: originalName || storedName,
+      type: contentType,
+      url: "/file/" + storedName,
+      storage: "pc"
+    };
+
+    const { data: inserted, error: insErr } = await supabase
+      .from("messages")
+      .insert({
+        id,
+        idempotency_key: idempotencyKey,
+        topic,
+        message: "",
+        time,
+        attachment
+      })
+      .select("id, time, topic, message, attachment")
+      .single();
+
+    if (insErr) {
+      fs.promises.unlink(finalPath).catch(() => {});
+      if (insErr.code === "23505" && idempotencyKey) {
+        const { data: existing } = await supabase
+          .from("messages")
+          .select("id, time, topic, message, attachment")
+          .eq("idempotency_key", idempotencyKey)
+          .maybeSingle();
+        if (existing) return res.json(rowToPacket(existing));
+      }
+      throw insErr;
+    }
+
+    const packet = rowToPacket(inserted);
+    res.json(packet);
+    broadcast(packet);
+    forwardToNtfyApp(packet);
+  } catch (error) {
+    console.error("Chunk complete error:", error.message || error);
+    res.status(500).json({ error: "Unable to finalize chunked upload" });
+  }
 });
 
 app.post("/:topic", async (req, res) => {
@@ -457,6 +630,7 @@ app.post("/:topic", async (req, res) => {
     const time = Math.floor(Date.now() / 1000);
     const id = crypto.randomUUID();
 
+    // Fast-path ephemeral control packets (typing, FX, live drawing, games) — skip DB for instant delivery
     if (String(req.get("cache") || "").toLowerCase() === "no" && !req.query.filename) {
       const packet = { id, time, event: "message", topic, message: body.toString("utf8") };
       res.json(packet);
@@ -496,8 +670,8 @@ app.post("/:topic", async (req, res) => {
       storedName = crypto.randomUUID() + extension;
       const contentType = req.get("content-type") || "application/octet-stream";
 
-      fs.mkdirSync(MEDIA_DIR, { recursive: true });
-      fs.writeFileSync(path.join(MEDIA_DIR, storedName), body);
+      await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
+      await fs.promises.writeFile(path.join(MEDIA_DIR, storedName), body);
 
       attachment = {
         name: originalName || storedName,
@@ -524,7 +698,7 @@ app.post("/:topic", async (req, res) => {
 
     if (insErr) {
       if (storedName) {
-        fs.unlink(path.join(MEDIA_DIR, storedName), () => {});
+        fs.promises.unlink(path.join(MEDIA_DIR, storedName)).catch(() => {});
       }
       if (insErr.code === "23505" && idempotencyKey) {
         const { data: existing } = await supabase
@@ -585,7 +759,6 @@ app.get("/:topics/json", async (req, res) => {
   }
 });
 
-
 function broadcast(packet) {
   const data = `data: ${JSON.stringify(packet)}\n\n`;
   for (const client of clients) {
@@ -626,7 +799,9 @@ async function cleanupOldMedia() {
     }
 
     if (fs.existsSync(MEDIA_DIR)) {
-      const cutoffMs = Date.now() - RETENTION_SEC * 1000;
+      const now = Date.now();
+      const cutoffMs = now - RETENTION_SEC * 1000;
+      const chunkCutoffMs = now - CHUNK_STALE_MS;
       const files = [];
       let totalBytes = 0;
 
@@ -635,6 +810,10 @@ async function cleanupOldMedia() {
         try {
           const st = fs.statSync(full);
           if (!st.isFile()) continue;
+          if (f.startsWith(".chunk_")) {
+            if (st.mtimeMs < chunkCutoffMs) fs.unlinkSync(full);
+            continue;
+          }
           if (st.mtimeMs < cutoffMs) {
             fs.unlinkSync(full);
           } else {
@@ -644,7 +823,6 @@ async function cleanupOldMedia() {
         } catch (_) {}
       }
 
-      // Keep Render's temporary disk under 400 MB by pruning oldest files first
       if (!IS_PC && totalBytes > RENDER_DISK_CAP_BYTES) {
         files.sort((a, b) => a.mtimeMs - b.mtimeMs);
         for (const item of files) {
@@ -668,6 +846,6 @@ app.listen(PORT, HOST, () => {
   console.log("--------------------------------");
   console.log(`PrivateCloud backend running (${SERVER_ROLE})`);
   console.log(`http://${HOST}:${PORT}`);
-  console.log(`Media storage: ${MEDIA_DIR} (Supabase Storage disabled)`);
+  console.log(`Media storage: ${MEDIA_DIR} (Supabase Storage disabled, 90 MB chunks)`);
   console.log("--------------------------------");
 });
