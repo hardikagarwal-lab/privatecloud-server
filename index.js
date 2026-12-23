@@ -38,8 +38,14 @@ app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || "0.0.0.0";
 const SERVER_ROLE = (process.env.SERVER_ROLE || "render").toLowerCase();
+const IS_PC = SERVER_ROLE === "pc";
 const BUCKET = process.env.SUPABASE_BUCKET || "privatecloud-media";
 const ROOT = path.join(__dirname, "..");
+const MEDIA_DIR = path.join(ROOT, "media");
+
+if (IS_PC) {
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+}
 
 const NTFY_PUSH_URL = (process.env.NTFY_PUSH_URL || "").trim();
 
@@ -69,8 +75,8 @@ function forwardToNtfyApp(packet) {
   }).catch(() => {});
 }
 
-
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB (Supabase Free Storage single-file limit)
+// PC uses D:\PrivateCloud\media (up to 95 MB per file via Cloudflare Tunnel); Render uses Supabase Storage (50 MB max)
+const MAX_UPLOAD_BYTES = (IS_PC ? 95 : 50) * 1024 * 1024;
 const RETENTION_SEC = 7 * 24 * 60 * 60;
 
 const ALLOWED_TOPICS = new Set([
@@ -93,22 +99,6 @@ const supabase = createClient(
   process.env.SUPABASE_SECRET_KEY,
   { auth: { persistSession: false, autoRefreshToken: false } }
 );
-
-const extraOrigins = (process.env.ALLOWED_ORIGINS || "")
-  .split(",")
-  .map(s => s.trim())
-  .filter(Boolean);
-
-function isAllowedOrigin(origin) {
-  if (!origin) return true;
-  if (extraOrigins.includes(origin)) return true;
-  if (origin === "https://sites.google.com") return true;
-  if (/^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/i.test(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/i.test(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.onrender\.com$/i.test(origin)) return true;
-  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return true;
-  return false;
-}
 
 app.use(cors({
   origin: "*",
@@ -164,14 +154,12 @@ async function getRegisteredPrimary() {
   return { primaryUrl: data.value, updatedAt: Number(data.updated_at) || 0 };
 }
 
-// Serve frontend if present in parent folder
 app.get("/", (req, res) => {
   const f = path.join(ROOT, "frontend.html");
   if (fs.existsSync(f)) return res.sendFile(f);
   return res.json({ status: "online", service: "PrivateCloud", role: SERVER_ROLE });
 });
 
-// Real health check verifying shared database connectivity
 app.get("/health", async (req, res) => {
   try {
     const { error } = await supabase
@@ -184,7 +172,8 @@ app.get("/health", async (req, res) => {
         status: "degraded",
         service: "PrivateCloud",
         role: SERVER_ROLE,
-        db: "error"
+        db: "error",
+        reason: error.message || "Supabase DB error"
       });
     }
 
@@ -193,21 +182,21 @@ app.get("/health", async (req, res) => {
       service: "PrivateCloud",
       role: SERVER_ROLE,
       db: "ok",
-      media: "enabled",
+      media: IS_PC ? "local_disk_D" : "supabase_bucket",
       retention: "7 days",
       maxUploadMB: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))
     });
-  } catch (_) {
+  } catch (err) {
     return res.status(503).json({
       status: "degraded",
       service: "PrivateCloud",
       role: SERVER_ROLE,
-      db: "unreachable"
+      db: "unreachable",
+      reason: (err && err.message) || "Supabase unreachable"
     });
   }
 });
 
-// PIN login (returns latest registered primary PC URL along with 30-day session token)
 app.post(
   "/login",
   loginLimiter,
@@ -218,7 +207,6 @@ app.post(
   })
 );
 
-// Server-to-server endpoint for PC tunnel startup script to register its latest Quick Tunnel URL
 app.post("/internal/register-primary", express.json({ limit: "2kb" }), async (req, res) => {
   try {
     if (!verifyTunnelSecret(req.get("x-tunnel-secret"))) {
@@ -250,7 +238,7 @@ app.post("/internal/register-primary", express.json({ limit: "2kb" }), async (re
 
 app.use(apiLimiter);
 
-// Serve uploaded media with Bearer token OR short-lived filename-scoped ticket (supports Range streaming)
+// Serve media: PC streams from D:\PrivateCloud\media first (0 Supabase bandwidth); falls back to Supabase for Render-uploaded files
 app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   try {
     const filename = req.params.filename;
@@ -269,6 +257,62 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
       return res.status(404).send("File not found or expired");
     }
 
+    const att = typeof record.attachment === "string"
+      ? JSON.parse(record.attachment)
+      : record.attachment;
+
+    const contentType = att.type || "application/octet-stream";
+    const safeName = String(att.name || filename).replace(/[^\w.\- ()]/g, "_");
+    const disp = req.query.dl === "1" ? `attachment; filename="${safeName}"` : "inline";
+
+    // 1. Stream directly from PC's D:\PrivateCloud\media when present
+    if (IS_PC) {
+      const localPath = path.join(MEDIA_DIR, filename);
+      if (fs.existsSync(localPath)) {
+        const total = fs.statSync(localPath).size;
+        res.setHeader("Content-Type", contentType);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, max-age=3600");
+        res.setHeader("Content-Disposition", disp);
+        res.setHeader("Accept-Ranges", "bytes");
+
+        const range = req.headers.range;
+        if (range) {
+          const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+          if (!m) return res.status(416).setHeader("Content-Range", `bytes */${total}`).end();
+          let start = m[1] ? parseInt(m[1], 10) : 0;
+          let end = m[2] ? parseInt(m[2], 10) : total - 1;
+          if (!m[1] && m[2]) {
+            start = Math.max(0, total - parseInt(m[2], 10));
+            end = total - 1;
+          }
+          if (start >= total || end >= total || start > end) {
+            return res.status(416).setHeader("Content-Range", `bytes */${total}`).end();
+          }
+          res.status(206);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+          res.setHeader("Content-Length", end - start + 1);
+          const stream = fs.createReadStream(localPath, { start, end });
+          req.on("close", () => { try { stream.destroy(); } catch (_) {} });
+          stream.on("error", () => { try { res.end(); } catch (_) {} });
+          return stream.pipe(res);
+        }
+
+        res.status(200);
+        res.setHeader("Content-Length", total);
+        const stream = fs.createReadStream(localPath);
+        req.on("close", () => { try { stream.destroy(); } catch (_) {} });
+        stream.on("error", () => { try { res.end(); } catch (_) {} });
+        return stream.pipe(res);
+      }
+    }
+
+    // 2. File lives only on PC's D: drive, and user is currently on Render
+    if (att.storage === "pc" && !IS_PC) {
+      return res.status(503).send("Stored on PC D: drive (turn PC on to view)");
+    }
+
+    // 3. Stream from Supabase Storage (used for files uploaded while on Render)
     const { data: signed, error: signErr } = await supabase.storage
       .from(BUCKET)
       .createSignedUrl(filename, 120);
@@ -285,21 +329,11 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
       return res.status(upstream.status === 404 ? 404 : 502).send("Unable to load file");
     }
 
-    const att = typeof record.attachment === "string"
-      ? JSON.parse(record.attachment)
-      : record.attachment;
-
-    const contentType = att.type || upstream.headers.get("content-type") || "application/octet-stream";
-    const safeName = String(att.name || filename).replace(/[^\w.\- ()]/g, "_");
-
     res.status(upstream.status);
-    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Type", att.type || upstream.headers.get("content-type") || "application/octet-stream");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "private, max-age=3600");
-    res.setHeader(
-      "Content-Disposition",
-      req.query.dl === "1" ? `attachment; filename="${safeName}"` : "inline"
-    );
+    res.setHeader("Content-Disposition", disp);
 
     for (const h of ["content-length", "content-range", "accept-ranges"]) {
       const val = upstream.headers.get(h);
@@ -318,10 +352,8 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   }
 });
 
-// Require valid Bearer token for all routes below
 app.use(authenticate);
 
-// Authenticated cluster discovery endpoint
 app.get("/cluster/primary", async (req, res) => {
   try {
     const info = await getRegisteredPrimary();
@@ -331,7 +363,6 @@ app.get("/cluster/primary", async (req, res) => {
   }
 });
 
-// Issue a 15-minute filename-scoped ticket for inline <video> playback & Save links
 app.get("/file/:filename/ticket", (req, res) => {
   const filename = req.params.filename;
   if (!/^[a-f0-9-]{36}(\.[a-z0-9]{1,12})?$/i.test(filename)) {
@@ -354,7 +385,6 @@ app.use((err, req, res, next) => {
   return next(err);
 });
 
-// Publish a message or upload a media file (with idempotency key deduplication)
 app.post("/:topic", async (req, res) => {
   try {
     const topic = req.params.topic;
@@ -384,6 +414,7 @@ app.post("/:topic", async (req, res) => {
     let message = "";
     let attachment = null;
     let storedName = null;
+    let storageLocation = null;
 
     if (req.query.filename && body.length > 0) {
       const originalName = path.basename(String(req.query.filename))
@@ -398,19 +429,27 @@ app.post("/:topic", async (req, res) => {
       storedName = crypto.randomUUID() + extension;
       const contentType = req.get("content-type") || "application/octet-stream";
 
-      const { error: uploadErr } = await supabase.storage
-        .from(BUCKET)
-        .upload(storedName, body, { contentType, upsert: false });
+      if (IS_PC) {
+        fs.mkdirSync(MEDIA_DIR, { recursive: true });
+        fs.writeFileSync(path.join(MEDIA_DIR, storedName), body);
+        storageLocation = "pc";
+      } else {
+        const { error: uploadErr } = await supabase.storage
+          .from(BUCKET)
+          .upload(storedName, body, { contentType, upsert: false });
 
-      if (uploadErr) {
-        console.error("Storage upload error:", uploadErr.message || uploadErr);
-        return res.status(502).json({ error: "Unable to upload media to shared storage" });
+        if (uploadErr) {
+          console.error("Supabase storage upload error:", uploadErr.message || uploadErr);
+          return res.status(502).json({ error: "Supabase storage error: " + (uploadErr.message || "limit or network issue") });
+        }
+        storageLocation = "supabase";
       }
 
       attachment = {
         name: originalName || storedName,
         type: contentType,
-        url: "/file/" + storedName
+        url: "/file/" + storedName,
+        storage: storageLocation
       };
     } else {
       message = body.toString("utf8");
@@ -431,7 +470,11 @@ app.post("/:topic", async (req, res) => {
 
     if (insErr) {
       if (storedName) {
-        supabase.storage.from(BUCKET).remove([storedName]).catch(() => {});
+        if (storageLocation === "pc") {
+          fs.unlink(path.join(MEDIA_DIR, storedName), () => {});
+        } else {
+          supabase.storage.from(BUCKET).remove([storedName]).catch(() => {});
+        }
       }
       if (insErr.code === "23505" && idempotencyKey) {
         const { data: existing } = await supabase
@@ -454,7 +497,6 @@ app.post("/:topic", async (req, res) => {
   }
 });
 
-// Read messages for one or more topics (NDJSON format preserved)
 app.get("/:topics/json", async (req, res) => {
   try {
     const topics = req.params.topics.split(",");
@@ -493,7 +535,6 @@ app.get("/:topics/json", async (req, res) => {
   }
 });
 
-// Live SSE stream (preserved for compatibility)
 app.get("/:topics/sse", (req, res) => {
   const topics = req.params.topics.split(",");
   if (!areValidTopics(topics)) {
@@ -535,25 +576,52 @@ async function cleanupOldMedia() {
       .lt("time", cutoffSec)
       .limit(100);
 
-    if (error || !expired || !expired.length) return;
+    if (!error && expired && expired.length) {
+      const pcFiles = [];
+      const pcIds = [];
+      const supaFiles = [];
+      const supaIds = [];
 
-    const filesToDelete = [];
-    const idsToClear = [];
+      for (const row of expired) {
+        const att = typeof row.attachment === "string"
+          ? JSON.parse(row.attachment)
+          : row.attachment;
+        if (!att || !att.url || !att.url.startsWith("/file/")) continue;
+        const fname = att.url.slice(6);
+        if (att.storage === "pc") {
+          pcFiles.push(fname);
+          pcIds.push(row.id);
+        } else {
+          supaFiles.push(fname);
+          supaIds.push(row.id);
+        }
+      }
 
-    for (const row of expired) {
-      const att = typeof row.attachment === "string"
-        ? JSON.parse(row.attachment)
-        : row.attachment;
-      if (att && att.url && att.url.startsWith("/file/")) {
-        filesToDelete.push(att.url.slice(6));
-        idsToClear.push(row.id);
+      if (IS_PC && pcFiles.length) {
+        for (const f of pcFiles) {
+          try { fs.unlinkSync(path.join(MEDIA_DIR, f)); } catch (_) {}
+        }
+        await supabase.from("messages").update({ attachment: null }).in("id", pcIds);
+        console.log(`Cleaned up ${pcFiles.length} expired local media file(s) from D:.`);
+      }
+
+      if (supaFiles.length) {
+        await supabase.storage.from(BUCKET).remove(supaFiles);
+        await supabase.from("messages").update({ attachment: null }).in("id", supaIds);
+        console.log(`Cleaned up ${supaFiles.length} expired Supabase media file(s).`);
       }
     }
 
-    if (filesToDelete.length) {
-      await supabase.storage.from(BUCKET).remove(filesToDelete);
-      await supabase.from("messages").update({ attachment: null }).in("id", idsToClear);
-      console.log(`Cleaned up ${filesToDelete.length} expired media file(s).`);
+    // Also prune any orphaned files older than 7 days on PC D: drive
+    if (IS_PC && fs.existsSync(MEDIA_DIR)) {
+      const cutoffMs = Date.now() - RETENTION_SEC * 1000;
+      for (const f of fs.readdirSync(MEDIA_DIR)) {
+        const full = path.join(MEDIA_DIR, f);
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile() && st.mtimeMs < cutoffMs) fs.unlinkSync(full);
+        } catch (_) {}
+      }
     }
   } catch (error) {
     console.error("Media cleanup error:", error.message || error);
@@ -567,6 +635,6 @@ app.listen(PORT, HOST, () => {
   console.log("--------------------------------");
   console.log(`PrivateCloud backend running (${SERVER_ROLE})`);
   console.log(`http://${HOST}:${PORT}`);
-  console.log("Storage: Shared Supabase PostgreSQL + Private Bucket");
+  console.log(`Media storage: ${IS_PC ? MEDIA_DIR : "Supabase bucket (" + BUCKET + ")"}`);
   console.log("--------------------------------");
 });
