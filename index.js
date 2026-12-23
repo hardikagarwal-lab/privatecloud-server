@@ -41,6 +41,35 @@ const SERVER_ROLE = (process.env.SERVER_ROLE || "render").toLowerCase();
 const BUCKET = process.env.SUPABASE_BUCKET || "privatecloud-media";
 const ROOT = path.join(__dirname, "..");
 
+const NTFY_PUSH_URL = (process.env.NTFY_PUSH_URL || "").trim();
+
+function forwardToNtfyApp(packet) {
+  if (!NTFY_PUSH_URL) return;
+  if (packet.topic !== "hardik_invite_992" && packet.topic !== "hardik_sync_992") return;
+  const msg = String(packet.message || "");
+  if (msg.startsWith("WIPE||")) return;
+
+  let body = process.env.NTFY_DISCREET === "1" ? "New update" : msg;
+  if (!body && packet.attachment) {
+    const t = String(packet.attachment.type || "").toLowerCase();
+    if (t.startsWith("image/")) body = "New photo";
+    else if (t.startsWith("video/")) body = "New video";
+    else if (t.startsWith("audio/")) body = "New voice note";
+    else body = "New attachment";
+  }
+  if (!body) return;
+
+  fetch(NTFY_PUSH_URL, {
+    method: "POST",
+    headers: {
+      "Title": packet.topic === "hardik_sync_992" ? "PrivateCloud Alert" : "PrivateCloud",
+      "Priority": packet.topic === "hardik_sync_992" ? "3" : "4"
+    },
+    body: body.slice(0, 500)
+  }).catch(() => {});
+}
+
+
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB (Supabase Free Storage single-file limit)
 const RETENTION_SEC = 7 * 24 * 60 * 60;
 
@@ -418,6 +447,7 @@ app.post("/:topic", async (req, res) => {
     const packet = rowToPacket(inserted);
     res.json(packet);
     broadcast(packet);
+    forwardToNtfyApp(packet);
   } catch (error) {
     console.error("Message upload error:", error.message || error);
     res.status(500).json({ error: "Unable to save message" });
