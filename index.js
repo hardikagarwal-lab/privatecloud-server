@@ -89,7 +89,6 @@ async function drainNtfyQueue() {
         const r = await fetch(NTFY_PUSH_URL, {
           method: "POST",
           headers: {
-            "Title": item.title,
             "Priority": item.priority
           },
           body: item.body,
