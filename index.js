@@ -122,6 +122,29 @@ const apiLimiter = rateLimit({
   message: { error: "Too many requests. Please try again shortly." }
 });
 
+const SSE_TICKET_MS = 10 * 60 * 1000;
+
+function createSseTicket() {
+  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + SSE_TICKET_MS })).toString("base64url");
+  const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + payload).digest("base64url");
+  return { ticket: payload + "." + sig, expiresIn: SSE_TICKET_MS };
+}
+
+function verifySseTicket(ticket) {
+  try {
+    if (typeof ticket !== "string") return false;
+    const parts = ticket.split(".");
+    if (parts.length !== 2) return false;
+    const expected = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + parts[0]).digest();
+    const actual = Buffer.from(parts[1], "base64url");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
+    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    return Number.isFinite(payload.exp) && payload.exp > Date.now();
+  } catch (_) {
+    return false;
+  }
+}
+
 const clients = new Set();
 
 function rowToPacket(row) {
@@ -354,7 +377,43 @@ app.get("/file/:filename", authenticateFileRequest, async (req, res) => {
   }
 });
 
+// Live SSE push stream (authenticated via 10-minute signed ticket)
+app.get("/:topics/sse", (req, res) => {
+  const topics = req.params.topics.split(",");
+  if (!areValidTopics(topics)) {
+    return res.status(400).send("Invalid or unauthorized topic");
+  }
+  const ticket = typeof req.query.ticket === "string" ? req.query.ticket : "";
+  if (!verifySseTicket(ticket)) {
+    return res.status(401).send("Authentication required");
+  }
+
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+  const client = { res, topics };
+  clients.add(client);
+  res.write(": connected\n\n");
+
+  const heartbeat = setInterval(() => {
+    try { res.write(": ping\n\n"); } catch (_) { clearInterval(heartbeat); clients.delete(client); }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    clients.delete(client);
+  });
+});
+
 app.use(authenticate);
+
+app.get("/sse/ticket", (req, res) => {
+  return res.json(createSseTicket());
+});
 
 app.get("/cluster/primary", async (req, res) => {
   try {
@@ -394,6 +453,17 @@ app.post("/:topic", async (req, res) => {
       return res.status(400).json({ error: "Invalid or unauthorized topic" });
     }
 
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const time = Math.floor(Date.now() / 1000);
+    const id = crypto.randomUUID();
+
+    if (String(req.get("cache") || "").toLowerCase() === "no" && !req.query.filename) {
+      const packet = { id, time, event: "message", topic, message: body.toString("utf8") };
+      res.json(packet);
+      broadcast(packet);
+      return;
+    }
+
     const rawIdem = String(req.get("x-idempotency-key") || "").trim();
     const idempotencyKey = /^[A-Za-z0-9._:-]{8,128}$/.test(rawIdem) ? rawIdem : null;
 
@@ -408,10 +478,6 @@ app.post("/:topic", async (req, res) => {
         return res.json(rowToPacket(existing));
       }
     }
-
-    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    const time = Math.floor(Date.now() / 1000);
-    const id = crypto.randomUUID();
 
     let message = "";
     let attachment = null;
@@ -519,27 +585,6 @@ app.get("/:topics/json", async (req, res) => {
   }
 });
 
-app.get("/:topics/sse", (req, res) => {
-  const topics = req.params.topics.split(",");
-  if (!areValidTopics(topics)) {
-    return res.status(400).send("Invalid or unauthorized topic");
-  }
-
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    "Connection": "keep-alive",
-    "X-Accel-Buffering": "no"
-  });
-
-  const client = { res, topics };
-  clients.add(client);
-  res.write(": connected\n\n");
-
-  req.on("close", () => {
-    clients.delete(client);
-  });
-});
 
 function broadcast(packet) {
   const data = `data: ${JSON.stringify(packet)}\n\n`;
