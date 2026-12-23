@@ -82,7 +82,7 @@ function isAllowedOrigin(origin) {
 }
 
 app.use(cors({
-  origin: (origin, cb) => cb(null, isAllowedOrigin(origin)),
+  origin: "*",
   methods: ["GET", "POST", "OPTIONS"],
   allowedHeaders: [
     "Content-Type",
