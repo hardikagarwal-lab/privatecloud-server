@@ -1,0 +1,15 @@
+.env
+.env.*
+node_modules/
+logs/
+database/
+media/
+*.sqlite*
+*.cmd
+*.log
+package-lock.json
+index-*.js
+backup.js
+usb-backup.js
+migrate-to-supabase.js
+media-test.txt
