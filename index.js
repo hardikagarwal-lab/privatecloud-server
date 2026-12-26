@@ -44,6 +44,8 @@ const ROOT = path.join(__dirname, "..");
 
 const MEDIA_DIR = IS_PC ? path.join(ROOT, "media") : path.join(__dirname, "media");
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const STICKERS_DIR = IS_PC ? path.join(ROOT, "stickers") : path.join(__dirname, "stickers");
+fs.mkdirSync(STICKERS_DIR, { recursive: true });
 
 const NTFY_PUSH_URL = (process.env.NTFY_PUSH_URL || "").trim();
 
@@ -57,7 +59,8 @@ function enqueueNtfyPush(packet) {
   const msg = String(packet.message || "");
   if (msg.startsWith("WIPE||")) return;
 
-  let body = process.env.NTFY_DISCREET === "1" ? "New update" : msg;
+  const isStickerMsg = /(?:^|:\s*)STK\|\|[^<>\r\n]+\.(?:webp|png|gif)$/i.test(msg.trim());
+  let body = process.env.NTFY_DISCREET === "1" ? "New update" : (isStickerMsg ? "Sticker" : msg);
   if (!body && packet.attachment) {
     const t = String(packet.attachment.type || "").toLowerCase();
     if (t.startsWith("image/")) body = "New photo";
@@ -151,6 +154,42 @@ function createSseTicket() {
   const payload = Buffer.from(JSON.stringify({ exp: Date.now() + SSE_TICKET_MS })).toString("base64url");
   const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("sse:" + payload).digest("base64url");
   return { ticket: payload + "." + sig, expiresIn: SSE_TICKET_MS };
+}
+
+const STICKER_TICKET_MS = 24 * 60 * 60 * 1000;
+
+function createStickerTicket() {
+  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + STICKER_TICKET_MS })).toString("base64url");
+  const sig = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("stk:" + payload).digest("base64url");
+  return { ticket: payload + "." + sig, expiresIn: STICKER_TICKET_MS };
+}
+
+function verifyStickerTicket(ticket) {
+  try {
+    if (typeof ticket !== "string") return false;
+    const parts = ticket.split(".");
+    if (parts.length !== 2) return false;
+    const expected = crypto.createHmac("sha256", process.env.SESSION_SECRET).update("stk:" + parts[0]).digest();
+    const actual = Buffer.from(parts[1], "base64url");
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
+    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    return Number.isFinite(payload.exp) && payload.exp > Date.now();
+  } catch (_) {
+    return false;
+  }
+}
+
+function isSafeStickerName(name) {
+  if (typeof name !== "string" || !name || name.length > 180) return false;
+  if (name.startsWith(".") || name.includes("/") || name.includes("\\") || name.includes("..")) return false;
+  return /\.(webp|png|gif)$/i.test(name);
+}
+
+function stickerMime(name) {
+  const ext = path.extname(name).toLowerCase();
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  return "image/png";
 }
 
 function verifySseTicket(ticket) {
@@ -538,10 +577,46 @@ app.get("/:topics/sse", (req, res) => {
   });
 });
 
+app.get("/stickers/file/:filename", (req, res) => {
+  const filename = req.params.filename;
+  if (!isSafeStickerName(filename)) return res.status(400).send("Invalid sticker name");
+  const ticket = typeof req.query.ticket === "string" ? req.query.ticket : "";
+  if (!verifyStickerTicket(ticket)) return res.status(401).send("Authentication required");
+  const fullPath = path.join(STICKERS_DIR, filename);
+  if (!fs.existsSync(fullPath)) return res.status(404).send("Sticker not found");
+  res.setHeader("Content-Type", stickerMime(filename));
+  res.setHeader("Cache-Control", "private, max-age=86400");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  return res.sendFile(fullPath);
+});
+
 app.use(authenticate);
 
 app.get("/sse/ticket", (req, res) => {
   return res.json(createSseTicket());
+});
+
+app.get("/stickers/list", async (req, res) => {
+  try {
+    await fs.promises.mkdir(STICKERS_DIR, { recursive: true });
+    const entries = await fs.promises.readdir(STICKERS_DIR);
+    const items = [];
+    for (const name of entries) {
+      if (!isSafeStickerName(name)) continue;
+      try {
+        const st = await fs.promises.stat(path.join(STICKERS_DIR, name));
+        if (st.isFile() && st.size > 0 && st.size <= 5 * 1024 * 1024) {
+          items.push({ name, size: st.size, mtime: st.mtimeMs });
+        }
+      } catch (_) {}
+    }
+    items.sort((a, b) => b.mtime - a.mtime);
+    const { ticket } = createStickerTicket();
+    return res.json({ ticket, stickers: items.slice(0, 600), role: SERVER_ROLE });
+  } catch (err) {
+    console.error("Sticker list error:", err.message || err);
+    return res.status(500).json({ error: "Unable to list stickers" });
+  }
 });
 
 app.get("/cluster/primary", async (req, res) => {
@@ -573,6 +648,46 @@ app.use((err, req, res, next) => {
     });
   }
   return next(err);
+});
+
+app.post("/stickers/upload", async (req, res) => {
+  try {
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!body.length || body.length > 5 * 1024 * 1024) {
+      return res.status(413).json({ error: "Sticker must be under 5 MB" });
+    }
+    const rawName = path.basename(String(req.query.filename || "sticker.webp"))
+      .replace(/[^\w.\- ()]/g, "_")
+      .slice(0, 120);
+    let ext = path.extname(rawName).toLowerCase();
+    if (![".webp", ".png", ".gif"].includes(ext)) {
+      const ct = String(req.get("content-type") || "").toLowerCase();
+      ext = ct.includes("gif") ? ".gif" : (ct.includes("png") ? ".png" : ".webp");
+    }
+    const base = path.basename(rawName, path.extname(rawName)).replace(/^\.+/, "") || "sticker";
+    let finalName = base + ext;
+    await fs.promises.mkdir(STICKERS_DIR, { recursive: true });
+    if (fs.existsSync(path.join(STICKERS_DIR, finalName))) {
+      finalName = base + "_" + Date.now().toString(36) + ext;
+    }
+    await fs.promises.writeFile(path.join(STICKERS_DIR, finalName), body);
+    return res.json({ ok: true, sticker: { name: finalName, size: body.length, mtime: Date.now() } });
+  } catch (err) {
+    console.error("Sticker upload error:", err.message || err);
+    return res.status(500).json({ error: "Unable to save sticker" });
+  }
+});
+
+app.post("/stickers/delete", async (req, res) => {
+  try {
+    const payload = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "{}");
+    const name = String(payload.name || "");
+    if (!isSafeStickerName(name)) return res.status(400).json({ error: "Invalid sticker name" });
+    await fs.promises.unlink(path.join(STICKERS_DIR, name)).catch(() => {});
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: "Unable to delete sticker" });
+  }
 });
 
 app.post("/upload/chunk", async (req, res) => {
