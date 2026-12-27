@@ -57,10 +57,25 @@ function enqueueNtfyPush(packet) {
   if (!NTFY_PUSH_URL) return;
   if (packet.topic !== "hardik_invite_992" && packet.topic !== "hardik_sync_992") return;
   const msg = String(packet.message || "");
-  if (msg.startsWith("WIPE||")) return;
+  if (msg.startsWith("WIPE||")) {
+    ntfyQueue.push({
+      title: "PrivateCloud Alert",
+      priority: "4",
+      body: "⚠️ Chat was wiped",
+      attempts: 0
+    });
+    drainNtfyQueue();
+    return;
+  }
 
   const isStickerMsg = /(?:^|:\s*)STK\|\|[^<>\r\n]+\.(?:webp|png|gif)$/i.test(msg.trim());
-  let body = process.env.NTFY_DISCREET === "1" ? "New update" : (isStickerMsg ? "Sticker" : msg);
+  const isWhisperMsg = /(?:^|:\s*)(?:~W~|WHISP\|\|)/i.test(msg.trim());
+  const moodMap = { love:"💖 Love", kissing:"💋 Kissing", angry:"😡 Angry", pouty:"🥺 Pouty", flirty:"🔥 Flirty", teasing:"😏 Teasing", shy:"🙈 Shy", crying:"😭 Crying", happy:"🥳 Happy", miss:"🫂 Missing U", sleepy:"😴 Sleepy", jealous:"😒 Jealous", slam:"💥 Slam", loud:"📢 Loud", heart:"💓 Heartbeat", gentle:"☁️ Gentle" };
+  const cleanNtfyMsg = msg.replace(/(?:~M:([a-z]+)~|BEFX\|\|([a-z]+)\|\|)/i, (_, m1, m2) => {
+    const k = (m1 || m2 || "").toLowerCase();
+    return "[" + (moodMap[k] || k) + "] ";
+  });
+  let body = process.env.NTFY_DISCREET === "1" ? "New update" : (isStickerMsg ? "Sticker" : (isWhisperMsg ? "🤫 Whisper message" : cleanNtfyMsg));
   if (!body && packet.attachment) {
     const t = String(packet.attachment.type || "").toLowerCase();
     if (t.startsWith("image/")) body = "New photo";
@@ -239,6 +254,7 @@ const clients = new Set();
 
 // Fast in-memory caches so sending, SSE, polling, and file serving never wait on Supabase round-trips
 const recentPackets = [];
+const recentEphemeral = [];
 const recentIdemMap = new Map();
 const recentFileMetaMap = new Map();
 
@@ -826,6 +842,8 @@ app.post("/:topic", async (req, res) => {
 
     if (String(req.get("cache") || "").toLowerCase() === "no" && !req.query.filename) {
       const packet = { id, time, event: "message", topic, message: body.toString("utf8") };
+      recentEphemeral.push({ packet, ts: Date.now() });
+      if (recentEphemeral.length > 100) recentEphemeral.shift();
       res.json(packet);
       broadcast(packet);
       return;
@@ -945,6 +963,16 @@ app.get("/:topics/json", async (req, res) => {
       output.push(pkt);
     }
 
+    if (since !== "all") {
+      const epCutoff = Date.now() - 12000;
+      for (const ep of recentEphemeral) {
+        if (ep.ts < epCutoff) continue;
+        if (seen.has(ep.packet.id)) continue;
+        if (!topics.includes(ep.packet.topic)) continue;
+        seen.add(ep.packet.id);
+        output.push(ep.packet);
+      }
+    }
     res.type("text/plain").send(output.map(item => JSON.stringify(item)).join("\n"));
   } catch (error) {
     console.error("History error:", error.message || error);
