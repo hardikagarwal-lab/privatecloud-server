@@ -282,6 +282,24 @@ function recordRecentPacket(packet, idempotencyKey) {
   }
 }
 
+async function persistMessageNow(record) {
+  const delays = [600, 1500];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const { error } = await supabase.from("messages").insert(record);
+      if (!error || error.code === "23505") return true;
+      throw error;
+    } catch (err) {
+      if (attempt === delays.length) {
+        console.error("DB_PERSIST_SYNC_FAILED:", err.message || err);
+        return false;
+      }
+      await new Promise(r => setTimeout(r, delays[attempt]));
+    }
+  }
+  return false;
+}
+
 async function persistMessageToSupabase(record) {
   const delays = [1500, 4000, 8000];
   for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -894,13 +912,7 @@ app.post("/:topic", async (req, res) => {
       ...(attachment ? { attachment } : {})
     };
 
-    recordRecentPacket(packet, idempotencyKey);
-
-    // Respond, push over SSE, and trigger ntfy IMMEDIATELY — persist to Supabase asynchronously
-    res.json(packet);
-    broadcast(packet);
-    enqueueNtfyPush(packet);
-    persistMessageToSupabase({
+    const saved = await persistMessageNow({
       id,
       idempotency_key: idempotencyKey,
       topic,
@@ -908,6 +920,14 @@ app.post("/:topic", async (req, res) => {
       time,
       attachment
     });
+    if (!saved) {
+      return res.status(503).json({ error: "Database busy, retrying" });
+    }
+
+    recordRecentPacket(packet, idempotencyKey);
+    res.json(packet);
+    broadcast(packet);
+    enqueueNtfyPush(packet);
   } catch (error) {
     console.error("Message upload error:", error.message || error);
     res.status(500).json({ error: "Unable to save message" });
@@ -936,14 +956,26 @@ app.get("/:topics/json", async (req, res) => {
 
     let rows = [];
     try {
-      const { data, error } = await supabase
-        .from("messages")
-        .select("id, time, topic, message, attachment")
-        .in("topic", topics)
-        .gte("time", sinceTime)
-        .order("seq", { ascending: true })
-        .limit(2000);
-      if (!error && data) rows = data;
+      const PAGE_SIZE = 1000;
+      const MAX_PAGES = 5;
+      let cursorSeq = null;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        let q = supabase
+          .from("messages")
+          .select("seq, id, time, topic, message, attachment")
+          .in("topic", topics)
+          .gte("time", sinceTime)
+          .order("seq", { ascending: false })
+          .limit(PAGE_SIZE);
+        if (cursorSeq !== null) q = q.lt("seq", cursorSeq);
+        const { data, error } = await q;
+        if (error) throw error;
+        if (!data || !data.length) break;
+        rows.push(...data);
+        if (data.length < PAGE_SIZE) break;
+        cursorSeq = data[data.length - 1].seq;
+      }
+      rows.reverse();
     } catch (dbErr) {
       console.error("History DB read warning:", dbErr.message || dbErr);
     }
