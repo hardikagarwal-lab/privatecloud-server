@@ -242,9 +242,10 @@ app.use(cors({
   exposedHeaders: ["Content-Length", "Content-Range", "Accept-Ranges"]
 }));
 
+let lastHealthDbOkAt = 0;
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: 600,
+  limit: 3000,
   standardHeaders: "draft-8",
   legacyHeaders: false,
   message: { error: "Too many requests. Please try again shortly." }
@@ -421,10 +422,14 @@ app.get("/", (req, res) => {
 
 app.get("/health", async (req, res) => {
   try {
-    const { error } = await supabase
+    let error = null;
+    if (Date.now() - lastHealthDbOkAt > 30000) {
+      ({ error } = await supabase
       .from("app_state")
       .select("key")
-      .limit(1);
+      .limit(1));
+      if (!error) lastHealthDbOkAt = Date.now();
+    }
 
     if (error) {
       return res.status(503).json({
